@@ -156,7 +156,7 @@ def fingerprint(data, mode):
 
 
 def inspect(paths, token):
-    candidate, external = {}, []
+    candidate, external, local = {}, [], []
     for name in paths:
         p = safe(name)
         if token in name or SECRET.search(name.encode()):
@@ -183,8 +183,11 @@ def inspect(paths, token):
                 ref = rel
             if not ref.startswith(("topics/", "context/")) or not safe(ref).is_file():
                 raise Stop("必需来源不存在或越界：" + ref)
+            if ref not in paths and not git("ls-files","--",ref):
+                raise Stop("必需来源未纳入版本：" + ref)
+            local.append(ref)
         candidate[name] = fingerprint(data, "100755" if p.stat().st_mode & stat.S_IXUSR else "100644")
-    return candidate, sorted(set(external))
+    return candidate, sorted(set(external)), sorted(set(local))
 
 
 def committed(d, head):
@@ -198,7 +201,15 @@ def committed(d, head):
     names = split(git("diff", "--no-renames", "--name-only", "-z", parents, head))
     if sorted(names) != sorted(d["candidate"]):
         return False
-    return tree_matches(head, d["candidate"])
+    return tree_matches(head, d["candidate"]) and references_present(head,d.get("local",[]))
+
+
+def references_present(tree, names):
+    for name in names:
+        entry = git("ls-tree","-z",tree,"--",name)
+        if not entry.startswith((b"100644 blob ",b"100755 blob ")):
+            return False
+    return True
 
 
 def tree_matches(tree, candidate):
@@ -220,13 +231,23 @@ def outcome(result, message, **details):
 
 def run(a):
     head = revision()
-    d = read_record()
-    if a.cmd in ("status", "recover") and not (getattr(a, "abort", False) or getattr(a, "takeover", False)):
+    diagnostic = a.cmd in ("status", "recover") and not (getattr(a, "abort", False) or getattr(a, "takeover", False))
+    record_error = ""
+    try:
+        d = read_record()
+    except Stop as e:
+        if not diagnostic:
+            raise
+        d, record_error = None, str(e)
+    if diagnostic:
         reason = ""
-        paths, staged = [], []
+        paths, staged = None, None
         try:
+            if os.fsdecode(git("rev-parse", "--show-toplevel", optional=True)).rstrip("\n") == str(ROOT):
+                paths, staged = changes()
+            if record_error:
+                raise Stop(record_error)
             core()
-            paths, staged = changes()
             if not d and paths:
                 raise Stop("存在未归属改动")
             if d and (head != d["base_commit"] or branch() != d["branch"] or "candidate" in d):
@@ -235,13 +256,13 @@ def run(a):
                 inspect(paths, d["token"])
         except Stop as e:
             reason = str(e)
-        state = ("RECOVERY_REQUIRED" if d else "BLOCKED") if reason else ("BUSY" if d else "READY")
+        state = ("RECOVERY_REQUIRED" if d or record_error else "BLOCKED") if reason else ("BUSY" if d else "READY")
         result = {"READY":"OK", "BUSY":"BUSY"}.get(state, "BLOCKED")
         info = dict(protocol_version=1, state=state, head=head, transaction_id=d["transaction_id"] if d else None)
         if a.cmd == "recover":
             info.update(base_commit=d["base_commit"] if d else None, source=d["source"] if d else None,
                         task=d["task"] if d else None, changed_paths=paths, staged_paths=staged,
-                        possible_commit=head if d and committed(d, head) else None, owner="UNKNOWN" if d else None,
+                        possible_commit=head if d and committed(d, head) else None, owner="UNKNOWN" if d or record_error else None,
                         next_step="确认原占用者停止并获授权后接管，核实差异再 finish" if d else "检查工作区")
         return outcome(result, reason or state, reason=reason, **info)
     core()
@@ -299,16 +320,17 @@ def run(a):
         return outcome("NO_CHANGE", "没有业务变更", transaction_id=d["transaction_id"], commit=None, changed_paths=[])
     if staged and not ("authorization" in d or "candidate" in d):
         raise Stop("存在来源未核实的暂存内容，请诊断并确认接管")
-    candidate, external = inspect(paths, d["token"])
+    candidate, external, local = inspect(paths, d["token"])
     if staged and set(staged) & set(split(git("diff", "--name-only", "--no-renames", "-z"))):
         raise Stop("暂存和工作区内容不同，请核实归属")
     msg = (f"knowledge: {a.message}\n\nSource-Repository: {d['source']}\nSource-Task: {d['task']}\n"
            f"Transaction: {d['transaction_id']}\nPurpose: {d['purpose']}")
-    d.update(candidate=candidate, external=external, message=msg)
+    d.update(candidate=candidate, external=external, local=local, message=msg)
     save(d)
     git("add", "-A", "--", *paths)
+    tree = git("write-tree").decode().strip()
     if (sorted(split(git("diff", "--cached", "--name-only", "--no-renames", "-z"))) != paths
-            or not tree_matches(git("write-tree").decode().strip(), candidate)):
+            or not tree_matches(tree, candidate) or not references_present(tree,local)):
         raise Stop("实际暂存路径或字节与候选不一致")
     git("commit", "--cleanup=verbatim", "-m", msg)
     new = revision()
@@ -345,7 +367,12 @@ def main():
             for arg in ("takeover","abort"):
                 group.add_argument("--"+arg, action="store_true")
             sub.add_argument("--confirm", help="确认原占用者停止并记录授权依据")
-    a = p.parse_args()
+    argv = sys.argv[1:]
+    if argv[:1] == ["finish"] and "--token" in argv:
+        i = argv.index("--token")
+        if i+1 < len(argv):
+            argv[i:i+2] = ["--token="+argv[i+1]]
+    a = p.parse_args(argv)
     try:
         mutates = a.cmd in ("begin","finish") or getattr(a,"takeover",False) or getattr(a,"abort",False)
         with guard() if mutates else contextlib.nullcontext():
