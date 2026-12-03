@@ -1,0 +1,7 @@
+/.tools/runtime/
+__pycache__/
+*.py[cod]
+/.env
+/.credentials
+/*.tmp
+/maintenance/.candidates/
