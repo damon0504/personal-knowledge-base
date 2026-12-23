@@ -18,12 +18,13 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".tools/runtime"
 RECORD = RUNTIME / "transaction.json"
-CORE = ("AGENTS.md", "README.md", ".tools/vault.py", "context/profile.md",
-        "context/preferences.md", "context/goals.md")
+CORE = ("AGENTS.md", "README.md", ".tools/vault.py")
+CONTEXT = ("context/profile.md", "context/preferences.md", "context/goals.md")
 ID = re.compile(r"[\w][\w.@-]{0,127}\Z")
 SECRET = re.compile(rb"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|AKIA[A-Z0-9]{16}|"
                     rb"(?:gh[pousr]_|github_pat_|sk-(?:proj-)?)[a-zA-Z0-9_-]{16,}|"
-                    rb"(?im:^\s*(?:api[_-]?key|password|access[_-]?token)\s*[:=]\s*[\"']?[^\s<\[\x7b]{8,})")
+                    rb"""(?i:(?<![\w.-])["']?(?:api[_-]?key|password|access[_-]?token)["']?\s*[:=]\s*"""
+                    rb"""["']?[^\s"'<>\[\]{},]{8,})""")
 
 
 class Stop(Exception):
@@ -70,7 +71,11 @@ def safe(name):
 def core():
     if os.fsdecode(git("rev-parse", "--show-toplevel", optional=True)).rstrip("\n") != str(ROOT) or not revision():
         raise Stop("需要独立且已有 HEAD 的 Git 工作区")
-    for name in CORE:
+    if branch() == "refs/heads/template":
+        raise Stop("独立模板分支不接受日常写入")
+    if not os.access(RUNTIME if RUNTIME.exists() else RUNTIME.parent, os.W_OK | os.X_OK):
+        raise Stop("运行目录不可写")
+    for name in CORE + CONTEXT:
         if not safe(name).is_file():
             raise Stop("缺少核心文件：" + name)
     for name in ("topics", "context"):
@@ -110,6 +115,9 @@ def read_record():
                 raise ValueError()
         if not d["token"] or not re.fullmatch("[0-9a-f]{40,64}", d["base_commit"]):
             raise ValueError()
+        retired = d.get("retired_tokens", [])
+        if not isinstance(retired, list) or not all(isinstance(t, str) and t for t in retired):
+            raise ValueError()
         return d
     except (ValueError, KeyError, TypeError):
         raise Stop("事务记录损坏，保留现场，需人工核实")
@@ -147,7 +155,8 @@ def summary(value):
 def sensitive(name):
     n = PurePosixPath(name).name.casefold()
     return (n == ".env" or n.startswith(".env.") or n.endswith((".pem", ".key", ".p12"))
-            or n in ("credentials", "credentials.json", "id_rsa", "id_ed25519", ".gitmodules",
+            or n in ("credentials", "credentials.json", ".credentials", ".credentials.json", "config.local.json",
+                     "id_rsa", "id_ed25519", ".gitmodules",
                      ".gitignore", ".gitattributes", ".git", ".gitkeep") or n.startswith(".git"))
 
 
@@ -155,22 +164,84 @@ def fingerprint(data, mode):
     return [mode, hashlib.sha256(data).hexdigest()]
 
 
-def inspect(paths, token):
+def contains_secret(data, record):
+    if SECRET.search(data):
+        return True
+    return record and any(t.encode() in data for t in (record["token"], *record.get("retired_tokens", [])))
+
+
+INBOX = "inbox/知识候选.md"
+
+
+def inbox(data, terms=()):
+    """One committed Markdown list. Only explicit searches return candidate text."""
+    today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date()
+
+    def day(value):
+        try:
+            date = datetime.date.fromisoformat(value)
+            if date.isoformat() == value and date <= today:
+                return date
+        except ValueError:
+            pass
+        raise Stop("候选日期须为不晚于今天的 YYYY-MM-DD（北京时间）")
+
+    lines = [line.rstrip() for line in data.decode().splitlines() if line.strip()]
+    if len(lines) < 2 or lines[0] != "# 知识候选" or not lines[1].startswith("上次集中检查："):
+        raise Stop("缺少候选标题或上次集中检查日期")
+    last = lines[1].split("：", 1)[1]
+    reviewed = None if last == "无" else day(last)
+    entries = {}
+    for i in range(2, len(lines), 6):
+        block = lines[i:i+6]
+        title = re.fullmatch(r"## (K-[0-9]{3,}) (\S.*)", block[0])
+        if not title or title[1] in entries or len(block) != 6:
+            raise Stop("候选编号、标题或字段数量有误")
+        entry = {"编号": title[1], "主题": title[2]}
+        for field, line in zip(("日期", "来源", "关联", "内容", "待处理"), block[1:]):
+            label, _, value = line.partition("：")
+            if label != field or value.strip() in ("", "无", "待填"):
+                raise Stop("候选缺少有效字段：" + field)
+            entry[field] = value.strip()
+        day(entry["日期"])
+        entries[title[1]] = entry
+    anchor = reviewed or min((day(x["日期"]) for x in entries.values()), default=today)
+    result = dict(pending_count=len(entries), last_review=reviewed and last,
+                  review_due=bool(entries) and (today-anchor).days >= 7)
+    if terms:
+        if not all(t.strip() for t in terms):
+            raise Stop("候选查询条件不能为空")
+        # Match identifiers as whole tokens, mixed Chinese/English topics as text.
+        patterns = [re.compile(r"(?<![A-Za-z0-9])"+re.escape(t)+r"(?![A-Za-z0-9])"
+                               if re.fullmatch(r"[A-Za-z]+-[0-9]+", t) else re.escape(t), re.I)
+                    for t in terms]
+        result["matches"] = [x for x in entries.values() if any(
+            pattern.search(x[key]) for pattern in patterns for key in ("编号", "主题", "来源", "关联"))]
+    return result
+
+
+def inspect(paths, record):
     candidate, external, local = {}, [], []
     for name in paths:
-        p = safe(name)
-        if token in name or SECRET.search(name.encode()):
+        if contains_secret(os.fsencode(name), record):
             raise Stop("文件名疑含凭据")
-        if (name != "README.md" and not name.startswith(("context/", "topics/"))) or sensitive(name):
+        p = safe(name)
+        allowed = (
+            name in ("README.md", INBOX) or name.startswith(("context/", "topics/")))
+        if not allowed or sensitive(name):
             raise Stop("未授权或敏感文件：" + name)
+        if name == INBOX and not p.is_file():
+            raise Stop("请保留空候选文件")
         if not p.exists():
             candidate[name] = None
             continue
         if not stat.S_ISREG(p.lstat().st_mode):
             raise Stop("仅允许普通文件：" + name)
         data = p.read_bytes()
-        if SECRET.search(data) or token.encode() in data:
+        if contains_secret(data, record):
             raise Stop("文件疑含凭据：" + name)
+        if name == INBOX:
+            inbox(data)
         for raw in re.findall(rb"(?m)^Required-Ref:[ \t]*(.*)$", data):
             ref = raw.decode("utf-8").strip()
             if ":" in ref:
@@ -242,9 +313,13 @@ def run(a):
     if diagnostic:
         reason = ""
         paths, staged = None, None
+        candidates = {}
         try:
             if os.fsdecode(git("rev-parse", "--show-toplevel", optional=True)).rstrip("\n") == str(ROOT):
                 paths, staged = changes()
+            if a.cmd == "status" and head:
+                data = git("show", head+":"+INBOX) if git("ls-tree", head, "--", INBOX) else "# 知识候选\n上次集中检查：无".encode()
+                candidates = inbox(data, a.match)
             if record_error:
                 raise Stop(record_error)
             core()
@@ -253,26 +328,37 @@ def run(a):
             if d and (head != d["base_commit"] or branch() != d["branch"] or "candidate" in d):
                 raise Stop("需核对事务提交或未完成的候选")
             if d:
-                inspect(paths, d["token"])
+                inspect(paths, d)
         except Stop as e:
             reason = str(e)
         state = ("RECOVERY_REQUIRED" if d or record_error else "BLOCKED") if reason else ("BUSY" if d else "READY")
         result = {"READY":"OK", "BUSY":"BUSY"}.get(state, "BLOCKED")
         info = dict(protocol_version=1, state=state, head=head, transaction_id=d["transaction_id"] if d else None)
+        info.update(candidates)
         if a.cmd == "recover":
-            info.update(base_commit=d["base_commit"] if d else None, source=d["source"] if d else None,
-                        task=d["task"] if d else None, changed_paths=paths, staged_paths=staged,
+            def public_paths(names):
+                if names is None or record_error:
+                    return None
+                return ["[已隐藏敏感路径]" if contains_secret(os.fsencode(n), d) else n for n in names]
+
+            info.update(
+                        base_commit=d["base_commit"] if d else None, source=d["source"] if d else None,
+                        task=d["task"] if d else None,
+                        changed_paths=public_paths(paths), staged_paths=public_paths(staged),
                         possible_commit=head if d and committed(d, head) else None, owner="UNKNOWN" if d or record_error else None,
-                        next_step="确认原占用者停止并获授权后接管，核实差异再 finish" if d else "检查工作区")
-        return outcome(result, reason or state, reason=reason, **info)
+                        next_step="占用不明请等待。仅在用户确认原写入者已停止且授权后接管，核对差异和已有提交，再用新凭据 finish" if d else "检查工作区")
+        message = reason or state
+        if state == "BUSY" and a.cmd == "status":
+            message = "有未结束的写入。若上次中断，先用 recover --json 只读诊断，不要重复写入"
+        return outcome(result, message, reason=reason, **info)
     core()
     paths, staged = changes()
     if a.cmd == "begin":
         if d:
-            raise Stop("已有写入事务", "BUSY")
+            raise Stop("已有写入事务，等候或用 recover --json 只读诊断", "BUSY")
         if paths:
             raise Stop("存在未归属改动")
-        if not ID.fullmatch(a.source) or not ID.fullmatch(a.task):
+        if not ID.fullmatch(a.source) or not ID.fullmatch(a.task) or SECRET.search((a.source+" "+a.task).encode()):
             raise Stop("来源和任务须为稳定标识")
         summary(a.purpose)
         if not git("check-ignore", "--", ".tools/runtime/transaction.json"):
@@ -288,7 +374,7 @@ def run(a):
         if not a.confirm:
             raise Stop("需要确认原占用者停止并记录授权依据")
         summary(a.confirm)
-        if d["token"] in a.confirm:
+        if contains_secret(a.confirm.encode(), d):
             raise Stop("确认说明含占用凭据")
         if branch() != d["branch"] or (head != d["base_commit"] and not committed(d, head)):
             raise Stop("版本漂移，需人工核对")
@@ -297,6 +383,8 @@ def run(a):
                 raise Stop("有待保护修改或提交，请接管核实")
             RECORD.unlink()
             return outcome("OK", "已按确认结束空事务", authorization=a.confirm)
+        # 仅在本地事务存续期间保留旧值，用于拦截正文、路径和说明中的旧凭据。
+        d.setdefault("retired_tokens", []).append(d["token"])
         d.update(token=secrets.token_urlsafe(32), authorization=a.confirm)
         save(d)
         return outcome("OK", "已接管，须复核现场", token=d["token"], transaction_id=d["transaction_id"])
@@ -311,7 +399,7 @@ def run(a):
         return outcome("OK", "已核实中断前的提交", transaction_id=d["transaction_id"],
                        commit=head, changed_paths=sorted(d["candidate"]), unverified_refs=d.get("external", []))
     summary(a.message)
-    if d["token"] in a.message:
+    if contains_secret(a.message.encode(), d):
         raise Stop("摘要含占用凭据")
     if a.path and sorted(set(a.path)) != paths:
         raise Stop("实际变更与审核清单不一致")
@@ -320,7 +408,7 @@ def run(a):
         return outcome("NO_CHANGE", "没有业务变更", transaction_id=d["transaction_id"], commit=None, changed_paths=[])
     if staged and not ("authorization" in d or "candidate" in d):
         raise Stop("存在来源未核实的暂存内容，请诊断并确认接管")
-    candidate, external, local = inspect(paths, d["token"])
+    candidate, external, local = inspect(paths, d)
     if staged and set(staged) & set(split(git("diff", "--name-only", "--no-renames", "-z"))):
         raise Stop("暂存和工作区内容不同，请核实归属")
     msg = (f"knowledge: {a.message}\n\nSource-Repository: {d['source']}\nSource-Task: {d['task']}\n"
@@ -346,7 +434,7 @@ class Parser(argparse.ArgumentParser):
         if "--json" in sys.argv:
             print(json.dumps(outcome("FAIL","命令或参数无效"),ensure_ascii=False))
             self.exit(1)
-        super().error(message)
+        super().error("命令或参数无效")
 
 
 def main():
@@ -355,6 +443,8 @@ def main():
     for name in ("status","begin","finish","recover"):
         sub = commands.add_parser(name)
         sub.add_argument("--json", action="store_true")
+        if name == "status":
+            sub.add_argument("--match", action="append", help="仅返回关联的知识候选，可重复")
         if name == "begin":
             for arg in ("source","task","purpose"):
                 sub.add_argument("--"+arg, required=True)

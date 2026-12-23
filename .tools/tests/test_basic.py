@@ -15,18 +15,21 @@ class Smoke(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "kb"
             root.mkdir()
-            for name in ("context", "topics", ".tools"):
-                shutil.copytree(SOURCE/name, root/name, ignore=shutil.ignore_patterns("runtime","__pycache__"))
-            for name in ("AGENTS.md","README.md",".gitignore"):
-                shutil.copyfile(SOURCE/name,root/name)
+            for name in (".tools", "topics", "context"):
+                (root/name).mkdir()
+            for name in ("AGENTS.md", "README.md", "context/profile.md", "context/goals.md", "context/preferences.md"):
+                (root/name).write_text("# 合成资料\n")
+            for name in (".gitignore", ".tools/vault.py"):
+                shutil.copyfile(SOURCE/name, root/name)
+            (root/"topics/已有.md").write_text("合成旧资料\n")
 
             def git(*args):
                 return subprocess.check_output(["git",*args],cwd=root).strip()
 
-            def call(*args):
+            def call(*args, code=0):
                 p = subprocess.run([sys.executable,root/".tools/vault.py",*args,"--json"],cwd=temp,capture_output=True)
                 result = json.loads(p.stdout)
-                self.assertEqual(p.returncode,0,result["message"])
+                self.assertEqual(p.returncode,code,result["message"])
                 return result
 
             git("init","-qb","main")
@@ -37,6 +40,14 @@ class Smoke(unittest.TestCase):
             self.assertEqual(call("status")["state"],"READY")
             lock = call("begin","--source","fixture","--task","manual","--purpose","合成自测")
             (root/"topics/示例.md").write_text("合成自测\n")
+            busy = call("status",code=5)
+            self.assertEqual(busy["state"],"BUSY")
+            self.assertIn("recover --json",busy["message"])
+            report = call("recover",code=5)
+            self.assertEqual(report["transaction_id"],lock["transaction_id"])
+            self.assertEqual(report["changed_paths"],["topics/示例.md"])
+            self.assertIsNone(report["possible_commit"])
+            self.assertNotIn(lock["token"],json.dumps(report))
             result = call("finish","--token",lock["token"],"--message","记录合成示例")
             self.assertEqual(result["commit"],git("rev-parse","HEAD").decode())
             self.assertEqual(result["changed_paths"],["topics/示例.md"])
